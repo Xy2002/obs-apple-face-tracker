@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (Apple Silicon core + benchmark + tests)
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DAFT_PORTABLE_ARM64=ON
+
+      - name: Build
+        run: cmake --build build --target aft_core aft_apple unit_tests metal_ane_benchmark -j
+
+      - name: Run unit tests
+        run: ./build/unit_tests
