@@ -1,0 +1,137 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float4 crop_rect;
+uniform float2 src_tex_size;
+uniform float2 out_tex_size;
+uniform float  sharpen_amount;
+uniform float  debug_enabled;
+uniform float4 debug_face_rect;
+uniform float4 debug_deadzone_rect;
+uniform float  debug_has_face;
+
+sampler_state textureSampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+    VertData v_out;
+    v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+    v_out.uv  = v_in.uv;
+    return v_out;
+}
+
+// Fully inlined for maximum compatibility with OBS 33 libobs-metal OBSShader transpiler.
+float4 PSFaceTrackerCrop(VertData v_in) : TARGET
+{
+    float2 src_uv = crop_rect.xy + v_in.uv * crop_rect.zw;
+
+    // 1. Fast 5-tap hardware-bilinear Catmull-Rom bicubic sampling.
+    float2 safe_src = max(src_tex_size, float2(1.0, 1.0));
+    float2 inv_size = float2(1.0, 1.0) / safe_src;
+    float2 sample_pos = src_uv * safe_src;
+    float2 tc1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tc1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = float2(1.0, 1.0) - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 tc0  = (tc1 - 1.0) * inv_size;
+    float2 tc3  = (tc1 + 2.0) * inv_size;
+    float2 tc12 = (tc1 + offset12) * inv_size;
+
+    float4 c = float4(0.0, 0.0, 0.0, 0.0);
+    c += image.Sample(textureSampler, float2(tc12.x, tc0.y))  * (w12.x * w0.y);
+    c += image.Sample(textureSampler, float2(tc0.x,  tc12.y)) * (w0.x  * w12.y);
+    c += image.Sample(textureSampler, float2(tc12.x, tc12.y)) * (w12.x * w12.y);
+    c += image.Sample(textureSampler, float2(tc3.x,  tc12.y)) * (w3.x  * w12.y);
+    c += image.Sample(textureSampler, float2(tc12.x, tc3.y))  * (w12.x * w3.y);
+
+    float w_sum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    float4 color = clamp(c / max(w_sum, 1e-5), 0.0, 1.0);
+
+    // 2. Optional Contrast-Adaptive Sharpening (CAS).
+    float2 safe_out = max(out_tex_size, float2(1.0, 1.0));
+    if (sharpen_amount > 0.005) {
+        float2 step_uv = crop_rect.zw / safe_out;
+        float3 center = color.rgb;
+        float3 n = image.Sample(textureSampler, src_uv + float2(0.0, -step_uv.y)).rgb;
+        float3 s = image.Sample(textureSampler, src_uv + float2(0.0,  step_uv.y)).rgb;
+        float3 w = image.Sample(textureSampler, src_uv + float2(-step_uv.x, 0.0)).rgb;
+        float3 e = image.Sample(textureSampler, src_uv + float2( step_uv.x, 0.0)).rgb;
+
+        float3 mn = min(min(n, s), min(min(w, e), center));
+        float3 mx = max(max(n, s), max(max(w, e), center));
+
+        float3 amp = clamp(min(mn, float3(1.0, 1.0, 1.0) - mx) / max(mx, float3(1e-4, 1e-4, 1e-4)), 0.0, 1.0);
+        amp = sqrt(amp);
+
+        float sharp_clamped = clamp(sharpen_amount, 0.0, 1.0);
+        float peak = -1.0 / lerp(8.0, 5.0, sharp_clamped);
+        float3 weight = amp * peak;
+
+        float3 rcp_norm = float3(1.0, 1.0, 1.0) / max(float3(1.0, 1.0, 1.0) + 4.0 * weight, float3(1e-4, 1e-4, 1e-4));
+        float3 sharpened = (center + (n + s + w + e) * weight) * rcp_norm;
+        color.rgb = clamp(lerp(center, sharpened, sharp_clamped), 0.0, 1.0);
+    }
+
+    // 3. Optional zero-CPU shader-drawn debug overlay.
+    if (debug_enabled > 0.5) {
+        float2 px_src = (float2(2.5, 2.5) * crop_rect.zw) / safe_out;
+
+        // Cyan deadzone rectangle
+        float2 dz_lo = debug_deadzone_rect.xy;
+        float2 dz_hi = debug_deadzone_rect.xy + debug_deadzone_rect.zw;
+        float dz_outer = step(dz_lo.x, src_uv.x) * step(src_uv.x, dz_hi.x) *
+                         step(dz_lo.y, src_uv.y) * step(src_uv.y, dz_hi.y);
+        float dz_inner = step(dz_lo.x + px_src.x, src_uv.x) * step(src_uv.x, dz_hi.x - px_src.x) *
+                         step(dz_lo.y + px_src.y, src_uv.y) * step(src_uv.y, dz_hi.y - px_src.y);
+        float dz_mask = clamp(dz_outer - dz_inner, 0.0, 1.0);
+        color.rgb = lerp(color.rgb, float3(0.0, 0.9, 1.0), dz_mask * 0.75);
+
+        if (debug_has_face > 0.5) {
+            // Green locked speaker bbox
+            float2 t = px_src * 1.25;
+            float2 f_lo = debug_face_rect.xy;
+            float2 f_hi = debug_face_rect.xy + debug_face_rect.zw;
+            float f_outer = step(f_lo.x, src_uv.x) * step(src_uv.x, f_hi.x) *
+                            step(f_lo.y, src_uv.y) * step(src_uv.y, f_hi.y);
+            float f_inner = step(f_lo.x + t.x, src_uv.x) * step(src_uv.x, f_hi.x - t.x) *
+                            step(f_lo.y + t.y, src_uv.y) * step(src_uv.y, f_hi.y - t.y);
+            float face_mask = clamp(f_outer - f_inner, 0.0, 1.0);
+            color.rgb = lerp(color.rgb, float3(0.15, 1.0, 0.35), face_mask * 0.95);
+        } else {
+            // Amber badge when searching / holding lost face
+            float2 corner = v_in.uv * safe_out;
+            float in_badge = step(14.0, corner.x) * step(corner.x, 34.0) *
+                             step(14.0, corner.y) * step(corner.y, 34.0);
+            color.rgb = lerp(color.rgb, float3(1.0, 0.65, 0.05), in_badge * 0.9);
+        }
+    }
+
+    return color;
+}
+
+technique Draw
+{
+    pass
+    {
+        vertex_shader = VSDefault(v_in);
+        pixel_shader  = PSFaceTrackerCrop(v_in);
+    }
+}

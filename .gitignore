@@ -1,0 +1,14 @@
+# Build outputs
+build/
+cmake-build-*/
+
+# Third-party fetched dependencies (use ./scripts/fetch_obs_headers.sh)
+third_party/obs-studio/
+third_party/dlib/
+
+# macOS / IDE metadata
+.DS_Store
+*.xcworkspace
+*.xcuserdata
+.vscode/
+.idea/
